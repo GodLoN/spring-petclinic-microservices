@@ -1,0 +1,258 @@
+name: Build and push images
+
+# CI only (PETPLAT-49, PETPLAT-105). For each changed service: build and test with Maven, build a
+# linux/arm64 image, scan it, and push it to the dev ECR repository. When every selected service has
+# been pushed, ask the platform repository to record the new tags. Nothing here deploys.
+# Setup and verification: docs/ci-guide.md in the platform repository.
+#
+# Actions are pinned to full commit SHAs. Update a pin and its version comment together.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run at a time, in push order, so an older commit cannot overwrite a newer image tag.
+# queue: max keeps every waiting run. The default keeps only the newest and would skip builds.
+concurrency:
+  group: build-push-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
+env:
+  PLATFORM_REPOSITORY: ${{ github.repository_owner }}/petclinic-platform
+  TRIVY_RELEASE: v0.70.0
+
+jobs:
+  changes:
+    name: Detect changed services
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A change under "shared" selects every service.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            shared: &shared
+              - 'pom.xml'
+              - 'mvnw'
+              - '.mvn/**'
+              - 'docker/Dockerfile'
+              - '.trivyignore'
+              - '.github/workflows/build-push.yml'
+            config-server:
+              - *shared
+              - 'spring-petclinic-config-server/**'
+            discovery-server:
+              - *shared
+              - 'spring-petclinic-discovery-server/**'
+            api-gateway:
+              - *shared
+              - 'spring-petclinic-api-gateway/**'
+            customers-service:
+              - *shared
+              - 'spring-petclinic-customers-service/**'
+            visits-service:
+              - *shared
+              - 'spring-petclinic-visits-service/**'
+            vets-service:
+              - *shared
+              - 'spring-petclinic-vets-service/**'
+            genai-service:
+              - *shared
+              - 'spring-petclinic-genai-service/**'
+            admin-server:
+              - *shared
+              - 'spring-petclinic-admin-server/**'
+
+      - name: Build the service matrix
+        id: matrix
+        env:
+          CHANGED: ${{ steps.filter.outputs.changes }}
+        run: |
+          services=$(jq -c 'map(select(. != "shared"))' <<<"$CHANGED")
+          echo "services=$services" >>"$GITHUB_OUTPUT"
+          if [ "$services" = "[]" ]; then
+            echo "No service or shared build file changed. Nothing to build." >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "Services to build: $services" >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Fail before any build if the run could not finish.
+      - name: Check required secrets
+        if: steps.matrix.outputs.services != '[]'
+        env:
+          MISSING: >-
+            ${{ secrets.AWS_ROLE_ARN == '' && 'AWS_ROLE_ARN' || '' }}
+            ${{ secrets.AWS_REGION == '' && 'AWS_REGION' || '' }}
+            ${{ secrets.AWS_ACCOUNT_ID == '' && 'AWS_ACCOUNT_ID' || '' }}
+            ${{ secrets.PLATFORM_REPO_TOKEN == '' && 'PLATFORM_REPO_TOKEN' || '' }}
+        run: |
+          if [ -n "${MISSING//[[:space:]]/}" ]; then
+            echo "::error::Missing repository secrets: $(echo $MISSING)"
+            exit 1
+          fi
+
+  build:
+    name: ${{ matrix.service }}
+    needs: changes
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # AWS OIDC
+    strategy:
+      fail-fast: false # every service reports its own result and scan
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    env:
+      SERVICE: ${{ matrix.service }}
+      MODULE: spring-petclinic-${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # pom.xml sets java.version 17, and docker/Dockerfile runs eclipse-temurin:17.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      # No buildDocker profile: it builds linux/amd64 and tags local images only.
+      - name: Build and test
+        run: ./mvnw -B --no-transfer-progress -pl "$MODULE" verify
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the linux/arm64 image
+        run: |
+          # Runtime ports. The docker.image.exposed.port values in the module POMs are stale.
+          case "$SERVICE" in
+            config-server)     port=8888 ;;
+            discovery-server)  port=8761 ;;
+            api-gateway)       port=8080 ;;
+            customers-service) port=8081 ;;
+            visits-service)    port=8082 ;;
+            vets-service)      port=8083 ;;
+            genai-service)     port=8084 ;;
+            admin-server)      port=9090 ;;
+            *) echo "::error::unknown service $SERVICE"; exit 1 ;;
+          esac
+          shopt -s nullglob
+          jars=("$MODULE"/target/*.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::expected one jar in $MODULE/target, found ${#jars[@]}"
+            exit 1
+          fi
+          image="petclinic-dev/$SERVICE:${GITHUB_SHA::7}"
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --load \
+            --file docker/Dockerfile \
+            --build-arg "ARTIFACT_NAME=$(basename "${jars[0]}" .jar)" \
+            --build-arg "EXPOSED_PORT=$port" \
+            --tag "$image" \
+            "$MODULE/target"
+          architecture=$(docker image inspect --format '{{.Architecture}}' "$image")
+          if [ "$architecture" != "arm64" ]; then
+            echo "::error::built image is $architecture, expected arm64"
+            exit 1
+          fi
+          echo "IMAGE=$image" >>"$GITHUB_ENV"
+
+      # The report is written first, whatever it contains, so it can be uploaded when the gate fails.
+      - name: Scan the image (report)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_RELEASE }}
+          image-ref: ${{ env.IMAGE }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: json
+          output: trivy-${{ matrix.service }}.json
+          timeout: 15m0s
+          exit-code: '0'
+
+      - name: Summarise findings
+        run: |
+          report="trivy-$SERVICE.json"
+          count() { jq --arg s "$1" '[.Results[]?.Vulnerabilities[]? | select(.Severity == $s)] | length' "$report"; }
+          critical=$(count CRITICAL)
+          high=$(count HIGH)
+          echo "$SERVICE: $critical CRITICAL, $high HIGH" >>"$GITHUB_STEP_SUMMARY"
+          if [ "$high" -gt 0 ]; then
+            echo "::warning title=Trivy::$SERVICE has $high HIGH findings (not blocking)"
+          fi
+
+      - name: Upload the scan report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-${{ matrix.service }}
+          path: trivy-${{ matrix.service }}.json
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+
+      # The gate. Any CRITICAL finding stops the job before AWS credentials exist or anything is
+      # pushed. Accepted CVEs go in .trivyignore with a reason and an expiry (docs/ci-guide.md).
+      - name: Fail on CRITICAL findings
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          image-ref: ${{ env.IMAGE }}
+          scanners: vuln
+          severity: CRITICAL
+          format: table
+          timeout: 15m0s
+          exit-code: '1'
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Push the scanned image
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+        run: |
+          docker tag "$IMAGE" "$REGISTRY/$IMAGE"
+          docker push "$REGISTRY/$IMAGE"
+          echo "Pushed $IMAGE" >>"$GITHUB_STEP_SUMMARY"
+
+  # Runs only when every build job succeeded, so the list holds only pushed services.
+  notify-platform:
+    name: Request the image tag update
+    needs: [changes, build]
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Send repository_dispatch app-image-built
+        env:
+          GH_TOKEN: ${{ secrets.PLATFORM_REPO_TOKEN }}
+          SERVICES: ${{ needs.changes.outputs.services }}
+        run: |
+          jq -n --arg sha "${GITHUB_SHA::7}" --argjson services "$SERVICES" \
+            '{event_type: "app-image-built", client_payload: {sha: $sha, services: $services}}' |
+            gh api --method POST "repos/$PLATFORM_REPOSITORY/dispatches" --input -
+          echo "Requested tag ${GITHUB_SHA::7} for $SERVICES in $PLATFORM_REPOSITORY" >>"$GITHUB_STEP_SUMMARY"
